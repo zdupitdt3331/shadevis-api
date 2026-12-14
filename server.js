@@ -810,6 +810,7 @@ async function authAccount(req) {
   return store.findAccount(session.nick);
 }
 
+const social = require('./social')({authAccount, readBody, json});
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const route = url.pathname;
@@ -915,6 +916,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (route.startsWith('/v1/social/')) return await social(req, res, route);
     if (route === '/api/register' && req.method === 'POST') {
       if (rateLimited(req, 'register', 10)) return json(res, 429, { error: 'Слишком много попыток. Попробуй позже.' });
       const body = await readBody(req);
