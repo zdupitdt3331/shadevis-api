@@ -322,16 +322,17 @@ async function loadPersistence() {
     );
     await chatPool.query(
       'CREATE TABLE IF NOT EXISTS cosmetics_store (' +
-      'nick text PRIMARY KEY, cape text, wings text, bodywear text, pet text, hat text)'
+      'nick text PRIMARY KEY, cape text, wings text, bodywear text, pet text, hat text, sword text)'
     );
     await chatPool.query(
       'CREATE TABLE IF NOT EXISTS party_state (id int PRIMARY KEY DEFAULT 1, payload jsonb NOT NULL)'
     );
+    await chatPool.query('ALTER TABLE cosmetics_store ADD COLUMN IF NOT EXISTS sword text');
     const cosmeticsRows = await chatPool.query('SELECT * FROM cosmetics_store');
     for (const row of cosmeticsRows.rows) {
       cosmetics.set(row.nick, {
         cape: row.cape || '', wings: row.wings || '',
-        bodywear: row.bodywear || '', pet: row.pet || '', hat: row.hat || '',
+        bodywear: row.bodywear || '', pet: row.pet || '', hat: row.hat || '', sword: row.sword || '',
       });
     }
     const kvMod = await chatPool.query("SELECT value FROM kv WHERE key = 'mod'");
@@ -377,10 +378,10 @@ async function persistCosmetics() {
     await ensurePersistence();
     for (const [nick, look] of cosmetics) {
       await chatPool.query(
-        'INSERT INTO cosmetics_store(nick, cape, wings, bodywear, pet, hat) VALUES($1,$2,$3,$4,$5,$6) ' +
+        'INSERT INTO cosmetics_store(nick, cape, wings, bodywear, pet, hat, sword) VALUES($1,$2,$3,$4,$5,$6,$7) ' +
         'ON CONFLICT (nick) DO UPDATE SET cape = EXCLUDED.cape, wings = EXCLUDED.wings, ' +
-        'bodywear = EXCLUDED.bodywear, pet = EXCLUDED.pet, hat = EXCLUDED.hat',
-        [nick, look.cape || '', look.wings || '', look.bodywear || '', look.pet || '', look.hat || '']
+        'bodywear = EXCLUDED.bodywear, pet = EXCLUDED.pet, hat = EXCLUDED.hat, sword = EXCLUDED.sword',
+        [nick, look.cape || '', look.wings || '', look.bodywear || '', look.pet || '', look.hat || '', look.sword || '']
       );
     }
   } catch { /* ignore */ }
@@ -1455,12 +1456,14 @@ const server = http.createServer(async (req, res) => {
       const name = String(body.name || '').trim().toLowerCase().slice(0, 32);
       if (!name) return json(res, 400, { error: 'bad cosmetic' });
       const clean = (value) => (value ? String(value).trim().slice(0, 32) : '');
+      await ensurePersistence();
       const look = {
         cape: clean(body.cape),
         wings: clean(body.wings),
         bodywear: clean(body.bodywear),
         pet: clean(body.pet),
         hat: clean(body.hat),
+        sword: Object.hasOwn(body, 'sword') ? clean(body.sword) : cosmetics.get(name)?.sword || '',
       };
       cosmetics.set(name, look);
       void persistCosmetics();
@@ -1468,6 +1471,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (route === '/v1/cosmetics' && req.method === 'GET') {
+      await ensurePersistence();
       const out = {};
       for (const [name, look] of cosmetics) out[name] = look;
       return json(res, 200, out);
