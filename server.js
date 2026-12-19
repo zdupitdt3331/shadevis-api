@@ -307,9 +307,15 @@ async function roleOf(name) {
 const avatarCache = new Map();
 
 let persistenceReady = false;
+let persistenceLoading = null;
 
 async function ensurePersistence() {
   if (!chatPool || persistenceReady) return;
+  if (!persistenceLoading) persistenceLoading = loadPersistence().finally(() => { persistenceLoading = null; });
+  return persistenceLoading;
+}
+
+async function loadPersistence() {
   try {
     await chatPool.query(
       'CREATE TABLE IF NOT EXISTS kv (key text PRIMARY KEY, value text NOT NULL)'
@@ -811,6 +817,7 @@ async function authAccount(req) {
 }
 
 const social = require('./social')({authAccount, readBody, json});
+const jarParty = require('./party')({parties, presence, readBody, json, persistParty, ensurePersistence});
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const route = url.pathname;
@@ -917,6 +924,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (route.startsWith('/v1/social/')) return await social(req, res, route);
+    if (/^\/(?:v1|api)\/party(?:\/|$)/.test(route)) return await jarParty(req, res, url);
     if (route === '/api/register' && req.method === 'POST') {
       if (rateLimited(req, 'register', 10)) return json(res, 429, { error: 'Слишком много попыток. Попробуй позже.' });
       const body = await readBody(req);
@@ -1594,100 +1602,6 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // ---------- party ----------
-    // приглашать и принимать пати могут только игроки с ShadeVisuals (presence, TTL 30с)
-    const modUserFresh = (name) => {
-      const seen = presence.get(String(name || '').toLowerCase());
-      return Boolean(seen) && Date.now() - seen <= 45000;
-    };
-
-    function partyOf(nick) {
-      const key = String(nick || '').toLowerCase();
-      for (const [leader, party] of parties) {
-        if (leader === key || party.members.has(key)) return { leader, party };
-      }
-      return null;
-    }
-
-    if (route === '/api/party/invite' && req.method === 'POST') {
-      const body = await readBody(req);
-      const from = String(body.from || '').toLowerCase().slice(0, 24);
-      const to = String(body.to || '').toLowerCase().slice(0, 24);
-      if (!from || !to || from === to) return json(res, 400, { error: 'bad invite' });
-      if (!modUserFresh(to)) return json(res, 403, { error: 'target_no_mod' });
-      const existing = partyOf(from);
-      const leader = existing ? existing.leader : from;
-      const party = existing ? existing.party : { members: new Set(), invites: new Map(), markers: new Map() };
-      if (!existing) {
-        party.members.add(from);
-        parties.set(leader, party);
-      }
-      if (party.members.has(to)) return json(res, 400, { error: 'already in party' });
-      party.invites.set(to, from);
-      void persistParty();
-      return json(res, 200, { ok: true, leader, members: [...party.members] });
-    }
-
-    if (route === '/v1/party' && req.method === 'GET') {
-      const nick = String(url.searchParams.get('nick') || '').toLowerCase().slice(0, 24);
-      if (!nick) return json(res, 400, { error: 'nick required' });
-      const existing = partyOf(nick);
-      const pending = [];
-      for (const [leader, party] of parties) {
-        for (const [to, from] of party.invites) {
-          if (to === nick) pending.push({ from, leader });
-        }
-      }
-      if (!existing) return json(res, 200, { party: null, pending });
-      const markers = {};
-      for (const [member, marker] of existing.party.markers) markers[member] = marker;
-      return json(res, 200, {
-        party: { leader: existing.leader, members: [...existing.party.members] },
-        pending,
-        markers,
-      });
-    }
-
-    if (route === '/api/party/answer' && req.method === 'POST') {
-      const body = await readBody(req);
-      const nick = String(body.nick || '').toLowerCase().slice(0, 24);
-      const from = String(body.from || '').toLowerCase().slice(0, 24);
-      const accept = Boolean(body.accept);
-      if (!modUserFresh(from)) return json(res, 403, { error: 'inviter_no_mod' });
-      if (!modUserFresh(to)) return json(res, 403, { error: 'target_no_mod' });
-      if (!nick || !from) return json(res, 400, { error: 'bad answer' });
-      const existing = partyOf(from);
-      if (!existing || !existing.party.invites.has(nick)) return json(res, 404, { error: 'invite not found' });
-      existing.party.invites.delete(nick);
-      if (accept) {
-        existing.party.members.add(nick);
-        return json(res, 200, { ok: true, party: { leader: existing.leader, members: [...existing.party.members] } });
-      }
-      return json(res, 200, { ok: true, declined: true });
-    }
-
-    if (route === '/api/party/marker' && req.method === 'POST') {
-      const body = await readBody(req);
-      const nick = String(body.nick || '').toLowerCase().slice(0, 24);
-      if (!nick) return json(res, 400, { error: 'nick required' });
-      const existing = partyOf(nick);
-      if (!existing) return json(res, 404, { error: 'no party' });
-      if (body.clear) existing.party.markers.delete(nick);
-      else existing.party.markers.set(nick, { x: Number(body.x) || 0, y: Number(body.y) || 0, z: Number(body.z) || 0, dim: String(body.dim || '') });
-      return json(res, 200, { ok: true });
-    }
-
-    if (route === '/api/party/leave' && req.method === 'POST') {
-      const body = await readBody(req);
-      const nick = String(body.nick || '').toLowerCase().slice(0, 24);
-      const existing = partyOf(nick);
-      if (!existing) return json(res, 200, { ok: true });
-      existing.party.members.delete(nick);
-      existing.party.markers.delete(nick);
-      if (existing.leader === nick || existing.party.members.size === 0) parties.delete(existing.leader);
-      return json(res, 200, { ok: true });
-    }
-
     // ---------- updater ----------
     if (route === '/api/mod/upload' && req.method === 'POST') {
       const key = String(req.headers['x-chat-key'] || '');
@@ -1822,76 +1736,7 @@ const server = http.createServer(async (req, res) => {
     }
     // ---------- /updater ----------
 
-    // ---------- party ----------
-    if (route === '/v1/party/invite' && req.method === 'POST') {
-      const body = await readBody(req);
-      const from = String(body.from || '').trim().toLowerCase().slice(0, 32);
-      const to = String(body.to || '').trim().toLowerCase().slice(0, 32);
-      if (!from || !to || from === to) return json(res, 400, { error: 'bad invite' });
-      partyInvites.set(to, { from, at: Date.now() });
-      return json(res, 200, { ok: true });
-    }
 
-    if (route === '/v1/party/invites' && req.method === 'GET') {
-      const name = String(url.searchParams.get('name') || '').trim().toLowerCase();
-      const out = [];
-      for (const [to, invite] of partyInvites) {
-        if (Date.now() - invite.at > 120000) { partyInvites.delete(to); continue; }
-        if (!modUserFresh(invite.from)) { partyInvites.delete(to); continue; }
-        if (to === name) out.push(invite.from);
-      }
-      return json(res, 200, { invites: out });
-    }
-
-    if (route === '/v1/party/reply' && req.method === 'POST') {
-      const body = await readBody(req);
-      const from = String(body.from || '').trim().toLowerCase().slice(0, 32);
-      const to = String(body.to || '').trim().toLowerCase().slice(0, 32);
-      const accept = Boolean(body.accept);
-      partyInvites.delete(to);
-      if (!accept) return json(res, 200, { ok: true, joined: false });
-      let id = partyMembers.get(from);
-      if (!id) { id = 'p' + (++partySeq); partyMembers.set(from, id); }
-      partyMembers.set(to, id);
-      if (!partyMarkers.has(id)) partyMarkers.set(id, []);
-      return json(res, 200, { ok: true, joined: true, party: id });
-    }
-
-    if (route === '/v1/party/leave' && req.method === 'POST') {
-      const body = await readBody(req);
-      const name = String(body.name || '').trim().toLowerCase();
-      partyMembers.delete(name);
-      return json(res, 200, { ok: true });
-    }
-
-    if (route === '/v1/party' && req.method === 'GET') {
-      const name = String(url.searchParams.get('name') || '').trim().toLowerCase();
-      const id = partyMembers.get(name) || null;
-      const members = [];
-      if (id) for (const [member, party] of partyMembers) if (party === id) members.push(member);
-      return json(res, 200, { party: id, members });
-    }
-
-    if (route === '/v1/party/marker' && req.method === 'POST') {
-      const body = await readBody(req);
-      const name = String(body.name || '').trim().toLowerCase();
-      const id = partyMembers.get(name);
-      if (!id) return json(res, 403, { error: 'not in party' });
-      const list = partyMarkers.get(id) || [];
-      list.push({ name, x: Number(body.x || 0), y: Number(body.y || 0), z: Number(body.z || 0), at: Date.now() });
-      while (list.length > 50) list.shift();
-      partyMarkers.set(id, list);
-      return json(res, 200, { ok: true });
-    }
-
-    if (route === '/v1/party/markers' && req.method === 'GET') {
-      const name = String(url.searchParams.get('name') || '').trim().toLowerCase();
-      const id = partyMembers.get(name);
-      if (!id) return json(res, 200, { markers: [] });
-      const list = (partyMarkers.get(id) || []).filter((m) => Date.now() - m.at < 300000);
-      return json(res, 200, { markers: list });
-    }
-    // ---------- /party ----------
 
     if (route.startsWith('/api/')) {
       return json(res, 404, { error: 'Неизвестный метод API' });
