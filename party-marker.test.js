@@ -1,0 +1,28 @@
+'use strict';
+const assert = require('node:assert/strict');
+const createParty = require('./party');
+(async () => {
+ let time=1_700_000_000_000;
+ const parties=new Map(), presence=new Map([['alice',time],['bob',time]]);
+ const handler=createParty({parties,presence,readBody:async req=>req.body,json:(_,status,data)=>({status,data}),persistParty:async()=>{},now:()=>time});
+ const a='a'.repeat(64),b='b'.repeat(64);
+ const call=(method,route,body,key)=>handler({method,body,headers:key?{'x-shade-party':key}:{}},null,new URL('/v1/party'+route,'http://localhost'));
+ const post=(route,body,key)=>call('POST',route,body,key);
+ await post('/session',{name:'alice'},a);await post('/session',{name:'bob'},b);
+ assert.equal((await post('/invite',{from:'alice',to:'bob'},a)).status,200);
+ assert.equal((await post('/reply',{from:'alice',to:'bob',accept:true},b)).status,200);
+ const snapshot=(await call('GET','/markers?nick=bob',null,b)).data;
+ assert.equal((await call('GET','/markers?nick=bob&wait=1&since='+snapshot.revision,null,a)).status,401);
+ const start=Date.now();const wait=call('GET','/markers?nick=bob&wait=1&since='+snapshot.revision,null,b);
+ await new Promise(resolve=>setTimeout(resolve,25));
+ const pose=[Array.from({length:24},(_,i)=>i/24)];
+ const marker={name:'alice',id:'marker-1',x:10,y:64,z:-12,dim:'minecraft:overworld',server:'example',target:'OtherPlayer',pose};
+ assert.equal((await post('/marker',marker,a)).status,200);
+ const got=await wait;assert.ok(Date.now()-start<1000);assert.equal(got.data.markers[0].id,'marker-1');assert.deepEqual(got.data.markers[0].pose,pose);
+ assert.equal((await post('/marker',{...marker,pose:[[1]]},a)).status,400);
+ assert.equal((await post('/message',{name:'alice',to:'bob',text:'Привет 😄🔥❤️'},a)).status,200);
+ assert.equal((await call('GET','/messages?nick=bob',null,b)).data.messages[0].text,'Привет 😄🔥❤️');
+ time+=9999; assert.equal((await call('GET','/markers?nick=bob',null,b)).data.markers.length,1);
+ time+=1; assert.equal((await call('GET','/markers?nick=bob',null,b)).data.markers.length,0);
+ console.log('PASS: instant long-poll marker delivery, pose, validation, 10-second expiry and Unicode emoji');
+})().catch(error=>{console.error(error);process.exitCode=1;});

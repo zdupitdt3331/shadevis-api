@@ -3,7 +3,7 @@
 const {createHash, timingSafeEqual} = require('node:crypto');
 
 const INVITE_TTL = 120000;
-const MARKER_TTL = 300000;
+const MARKER_TTL = 10000;
 const PRESENCE_TTL = 45000;
 const CHAT_TTL = 60000;
 const MESSAGE_TTL = 3600000;
@@ -40,6 +40,31 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
   };
   const chatHistory = party => (messages.get(party) || [])
     .filter(message => now() - message.at < MESSAGE_TTL);
+  const markerWaiters = new WeakMap();
+  const markerSnapshot = group => {
+    const markers = group ? [...group.party.markers].map(([key, marker]) => ({...marker, name: marker.name || key}))
+      .filter(marker => Number.isFinite(marker.at) && now() - marker.at < MARKER_TTL) : [];
+    const revision = createHash('sha256').update(JSON.stringify([group?.leader || '', markers])).digest('hex');
+    return {markers, revision, serverNow: now()};
+  };
+  const notifyMarkers = party => {
+    for (const resolve of markerWaiters.get(party) || []) resolve();
+  };
+  function waitForMarker(party, res) {
+    return new Promise(resolve => {
+      let waiters = markerWaiters.get(party);
+      if (!waiters) markerWaiters.set(party, waiters = new Set());
+      const finish = () => {
+        clearTimeout(timer);
+        waiters.delete(finish);
+        res?.off?.('close', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, 8000);
+      waiters.add(finish);
+      res?.once?.('close', finish);
+    });
+  }
   let saving = Promise.resolve();
   const save = () => {
     saving = saving.catch(() => {}).then(() => persistParty());
@@ -63,8 +88,9 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
         }
       }
       for (const [key, marker] of party.markers) {
-        if (marker && Number.isFinite(marker.at) && now() - marker.at > MARKER_TTL) {
+        if (marker && Number.isFinite(marker.at) && now() - marker.at >= MARKER_TTL) {
           party.markers.delete(key);
+          notifyMarkers(party);
           changed = true;
         }
       }
@@ -99,9 +125,14 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
       }
       if (action === 'invites') return ok(res, {invites: pending.map(invite => invite.from)});
       if (action === 'markers') {
-        return ok(res, {markers: group ? [...group.party.markers].map(([key, marker]) => ({
-          ...marker, name: marker.name || key
-        })) : []});
+        let snapshot = markerSnapshot(group);
+        if (group && url.searchParams.get('wait') === '1' && url.searchParams.get('since') === snapshot.revision) {
+          if (!authorized(req, name)) return fail(res, 401, 'chat_session_required');
+          await waitForMarker(group.party, res);
+          if (res?.destroyed) return;
+          snapshot = markerSnapshot(partyOf(name));
+        }
+        return ok(res, snapshot);
       }
       if (action === '') {
         const party = partyView(group);
@@ -201,20 +232,32 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
             if (invite.from === name) group.party.invites.delete(to);
           }
         }
+        notifyMarkers(group.party);
         await save();
       }
       return ok(res);
     }
     if (action === 'marker') {
       if (!group) return fail(res, 403, 'not in party');
+      let marker = null;
       if (body.clear) group.party.markers.delete(name);
       else {
         const x = Number(body.x), y = Number(body.y), z = Number(body.z);
         if (![x, y, z].every(Number.isFinite)) return fail(res, 400, 'bad marker');
-        group.party.markers.set(name, {name, x, y, z, dim: String(body.dim || ''), at: now()});
+        const id = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(body.id) ? body.id : '';
+        const target = typeof body.target === 'string' ? body.target.slice(0, 32) : '';
+        const pose = body.pose === undefined ? [] : body.pose;
+        if (!Array.isArray(pose) || pose.length > 12 || pose.some(box => !Array.isArray(box) || box.length !== 24
+            || box.some(value => typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > 32))) {
+          return fail(res, 400, 'bad marker pose');
+        }
+        marker = {name, x, y, z, id, target, pose,
+          dim: String(body.dim || '').slice(0, 128), server: String(body.server || '').slice(0, 256), at: now()};
+        group.party.markers.set(name, marker);
       }
+      notifyMarkers(group.party);
       await save();
-      return ok(res);
+      return ok(res, {ok: true, marker, serverNow: now()});
     }
     return fail(res, 404, 'unknown party route');
   };
