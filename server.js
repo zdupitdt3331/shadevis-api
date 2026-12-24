@@ -817,8 +817,9 @@ async function authAccount(req) {
   return store.findAccount(session.nick);
 }
 
-const social = require('./social')({authAccount, readBody, json});
-const jarParty = require('./party')({parties, presence, readBody, json, persistParty, ensurePersistence});
+const codeSecurity = require('./party-code-security').createSecurity();
+const social = require('./social')({authAccount, readBody, json, codeSecurity});
+const jarParty = require('./party')({parties, presence, readBody, json, persistParty, ensurePersistence, codeSecurity});
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const route = url.pathname;

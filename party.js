@@ -10,7 +10,7 @@ const CHAT_TTL = 60000;
 const MESSAGE_TTL = 3600000;
 const normalize = value => String(value || '').trim().toLowerCase().slice(0, 32);
 
-module.exports = ({parties, presence, readBody, json, persistParty, ensurePersistence, now = Date.now}) => {
+module.exports = ({parties, presence, readBody, json, persistParty, ensurePersistence, now = Date.now, codeSecurity}) => {
   const fresh = name => presence.has(name) && now() - presence.get(name) <= PRESENCE_TTL;
   const partyOf = name => {
     for (const [leader, party] of parties) {
@@ -25,7 +25,7 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
   // Legacy public party reads never expose this key or any chat messages.
   const sessions = new Map(), messages = new WeakMap();
   let lastMessageId = 0, nextSweep = 0;
-  const codes = createPartyCodes({now});
+  const codes = createPartyCodes({now,security:codeSecurity});
   const keyHash = req => {
     const key = req.headers?.['x-shade-party'];
     return typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)
@@ -170,7 +170,7 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
       if (!session) return fail(res, 401, 'chat_session_required');
       if (!fresh(name)) return fail(res, 403, 'player_no_mod');
       const issue = action === 'codes/issue';
-      if (!codes.allowed(name, issue?'issue':'join')) return fail(res,429,'too_many_requests');
+      if (!codes.allowed('standalone:'+name, issue?'issue':'join',req)) return fail(res,429,'too_many_requests');
       let outcome;
       if (issue) {
         const existing = partyOf(name);

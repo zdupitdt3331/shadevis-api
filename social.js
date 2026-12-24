@@ -3,10 +3,10 @@ const {randomUUID} = require('node:crypto');
 const createPartyCodes = require('./invite-codes');
 const nick = value => String(value || '').trim().toLowerCase().slice(0, 32);
 
-module.exports = ({authAccount, readBody, json, clock=Date.now}) => {
+module.exports = ({authAccount, readBody, json, clock=Date.now, codeSecurity}) => {
   const keys = new Map(), online = new Map(), invites = new Map(), groups = new Map();
   let seq = 0;
-  const codes = createPartyCodes({now:clock});
+  const codes = createPartyCodes({now:clock,security:codeSecurity});
   const leaderOf = group => group.members.values().next().value;
   const leave = name => {
     const group = groups.get(name);
@@ -66,7 +66,7 @@ module.exports = ({authAccount, readBody, json, clock=Date.now}) => {
     }
     if (route === '/v1/social/codes/issue' || route === '/v1/social/codes/join') {
       const issue = route.endsWith('/issue');
-      if (!codes.allowed(me,issue?'issue':'join')) return fail(429,'too_many_requests');
+      if (!codes.allowed('launcher:'+me,issue?'issue':'join',req)) return fail(429,'too_many_requests');
       let outcome;
       if (issue) {
         if (group && leaderOf(group)!==me) return fail(403,'leader_only');
