@@ -1,6 +1,7 @@
 'use strict';
 
 const {createHash, timingSafeEqual} = require('node:crypto');
+const createPartyCodes = require('./invite-codes');
 
 const INVITE_TTL = 120000;
 const MARKER_TTL = 10000;
@@ -24,6 +25,7 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
   // Legacy public party reads never expose this key or any chat messages.
   const sessions = new Map(), messages = new WeakMap();
   let lastMessageId = 0, nextSweep = 0;
+  const codes = createPartyCodes({now});
   const keyHash = req => {
     const key = req.headers?.['x-shade-party'];
     return typeof key === 'string' && /^[a-f0-9]{64}$/.test(key)
@@ -105,6 +107,7 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
     if (cleanup()) await save();
     if (now() >= nextSweep) {
       nextSweep = now() + CHAT_TTL;
+      codes.prune(now());
       for (const [name, session] of sessions) if (session.until <= now()) sessions.delete(name);
     }
 
@@ -159,6 +162,31 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
       }
       sessions.set(name, {hash, until: now() + CHAT_TTL, sentAt: existing?.sentAt});
       return ok(res, {ok:true, ttl:CHAT_TTL});
+    }
+
+    if (action === 'codes/issue' || action === 'codes/join') {
+      const name = normalize(body?.name || body?.nick);
+      const session = authorized(req, name);
+      if (!session) return fail(res, 401, 'chat_session_required');
+      if (!fresh(name)) return fail(res, 403, 'player_no_mod');
+      const issue = action === 'codes/issue';
+      if (!codes.allowed(name, issue?'issue':'join')) return fail(res,429,'too_many_requests');
+      let outcome;
+      if (issue) {
+        const existing = partyOf(name);
+        if (existing && existing.leader !== name) return fail(res,403,'leader_only');
+        const party = existing?.party || {members:new Set([name]),invites:new Map(),markers:new Map()};
+        outcome = codes.issue(party,name,name,session.hash.toString('hex'));
+        if (outcome.status === 200 && !existing) {parties.set(name,party);await save();}
+      } else {
+        outcome = codes.join(body.code,name,actor=>{
+          const g=partyOf(actor);if(!g)return null;
+          const s=sessions.get(actor);
+          return {party:g.party,leader:g.leader,id:g.leader,session:s&&s.until>now()&&fresh(actor)?s.hash.toString('hex'):null};
+        },party=>{party.members.add(name);for(const p of parties.values())p.invites.delete(name);notifyMarkers(party);});
+        if (outcome.status === 200) await save();
+      }
+      return outcome.status===200?ok(res,outcome.data):fail(res,outcome.status,outcome.error);
     }
 
     if (action === 'message') {
@@ -223,7 +251,7 @@ module.exports = ({parties, presence, readBody, json, persistParty, ensurePersis
     if (!mayAct(req, name)) return fail(res, 401, 'chat_session_required');
     if (action === 'leave') {
       if (group) {
-        if (group.leader === name) parties.delete(group.leader);
+        if (group.leader === name) {codes.revoke(group.party);parties.delete(group.leader);}
         else {
           group.party.members.delete(name);
           messages.set(group.party, chatHistory(group.party).filter(message => message.from !== name && message.to !== name));
